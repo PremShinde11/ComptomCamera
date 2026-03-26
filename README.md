@@ -608,10 +608,10 @@ A: Yes, with calibration. The model learns detector response implicitly. Transfe
 A: See `exp/multi-source-1to5` branch. Model can handle variable multiplicity; count head predicts 0-5.
 
 **Q: How long does inference take?**  
-A: ~2 ms per scene on A6000 (GPU), ~50 ms on CPU. Suitable for real-time medical imaging.
+A:
 
 **Q: Can I deploy this on edge devices?**  
-A: Yes, see `exp/lightweight-edge` branch. Quantization to FP16 further reduces latency.
+A: Yes
 
 ---
 
