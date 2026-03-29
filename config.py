@@ -15,16 +15,16 @@ torch.set_float32_matmul_precision("high")
 # PATHS
 # =============================================================================
 
-TRAIN_DIR   = os.path.join("data", "train")   # training CSV files
-TEST_DIR    = os.path.join("data", "test")    # test CSV files
+TRAIN_DIR   = os.path.join("data", "train", "src5")   # training CSV files
+TEST_DIR    = os.path.join("data", "test", "src1")    # test CSV files
 MODEL_DIR   = "models"                        # saved model checkpoints
 RESULTS_DIR = "results"                       # evaluation plots and metrics
 
 # ── Dataset defaults ──────────────────────────────────────────────────────────
-DEFAULT_TRAIN_FILES = 2000
+DEFAULT_TRAIN_FILES = 500
 DEFAULT_TEST_FILES  = 500
-DEFAULT_EVENTS      = 1500
-DEFAULT_SEED        = 0 # random seed for reproducibility (set to None for random)
+DEFAULT_EVENTS      = 500
+DEFAULT_SEED        = 0   # random seed for reproducibility (set to None for random)
 
 # ── Number of sources per file ─────────────────────────────────────────────────
 # Options:
@@ -35,9 +35,9 @@ DEFAULT_SEED        = 0 # random seed for reproducibility (set to None for rando
 NUM_SOURCES = 1  # Change this to control source generation
 
 # ── Event type fractions — must sum to 1.0 ───────────────────────────────────
-FRAC_TYPE1 = 0.20   # ideal "true coincidence" events (full energy deposition in LYSO with a recorded scatter in PMMA)
+FRAC_TYPE1 = 0.40   # ideal "true coincidence" events (full energy deposition in LYSO with a recorded scatter in PMMA)
 
-FRAC_TYPE2 = 0.50   # scatter singles (Compton scatter in PMMA but no absorption in LYSO)
+FRAC_TYPE2 = 0.30   # scatter singles (Compton scatter in PMMA but no absorption in LYSO)
 FRAC_TYPE3 = 0.29   # absorb  singles (energy deposition in LYSO without a recorded scatter in PMMA)
 FRAC_TYPE4 = 0.01   # noise events (random energy deposition in LYSO with no relation to any scatter in PMMA)
 
@@ -195,7 +195,7 @@ HEATMAP_Z_BINS  = 32              # 32 slices; 100mm / 32 = 3.125mm per bin
 # =============================================================================
 
 # Event padding
-MAX_EVENTS_PER_SCENE = 1000   # reduced from 1500 (largest memory saver)
+MAX_EVENTS_PER_SCENE = 500   # reduced from 1500 (largest memory saver)
 
 # Transformer encoder
 D_MODEL         = 192        # reduced from 256
@@ -215,9 +215,9 @@ DECODER_CHANNELS   = [192, 128, 64, 32]
 BATCH_SIZE    = 16           # reduced from 64 (major VRAM saver)
 LEARNING_RATE = 5e-4
 WEIGHT_DECAY  = 1e-4
-EPOCHS        = 150
+EPOCHS        = 100
 
-EARLY_STOP_PATIENCE= 30   # stop if val loss does not improve for N epochs
+EARLY_STOP_PATIENCE= 20   # stop if val loss does not improve for N epochs
 LR_PATIENCE        = 10    # reduce LR after N epochs without improvement
 LR_FACTOR          = 0.5   # multiply LR by this factor on plateau
 GRAD_CLIP_MAX_NORM = 1.0   # gradient clipping maximum L2 norm
@@ -225,11 +225,12 @@ GRAD_CLIP_MAX_NORM = 1.0   # gradient clipping maximum L2 norm
 # Coordinate loss is weighted much higher — gives direct, strong gradient
 # signal on mm accuracy. Heatmap BCE otherwise dominates and slows XY.
 LAMBDA_COORD   = 10.0   # weight of direct coordinate MSE loss (MLP head)
-LAMBDA_HEATMAP = 0.4   # weight of spatial heatmap BCE loss  (CNN head)
+LAMBDA_HEATMAP = 1.4   # weight of spatial heatmap BCE loss  (CNN head)
+
 
 # Multi-source prediction settings
-LAMBDA_COUNT         = 0.01   # weight for count classification loss (reduced from 2.0 to prevent early dominance)
-LAMBDA_CONFIDENCE    = 3.5   # weight for per-prediction confidence loss
+LAMBDA_COUNT         = 1.5   # weight for count classification loss (reduced from 2.0 to prevent early dominance)
+LAMBDA_CONFIDENCE    = 1.5   # weight for per-prediction confidence loss
 LAMBDA_REGULARISE    = 0.3   # push ghost predictions toward origin (tune if slots drift or cluster)
 # for training dataset with only one source per scene, we set MAX_SOURCES=5 but heavily weight the confidence loss to encourage the model to use only 1 slot and assign low confidence to the others. This allows the model to learn from a single-source dataset while still having the capacity to predict multiple sources if needed in future datasets with more sources per scene.
 MAX_SOURCES          = 5     # maximum number of sources per scene (model predicts this many; set to 1 for single-source dataset)

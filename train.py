@@ -188,7 +188,7 @@ class ComptonEventDataset(Dataset):
         self.augment = augment
         print(f"  Dataset: {len(csv_file_paths)} scenes  |  up to {MAX_SOURCES} sources each")
         if augment:
-            print(f"  ✓ Augmentation enabled (X/Y flips)")
+            print("  [OK] Augmentation enabled (X/Y flips)")
 
     def __len__(self):
         return len(self.csv_file_paths)
@@ -659,7 +659,7 @@ class Logger:
         pd.DataFrame(self.rows).to_csv(self.path, index=False)
 
     def print(self, epoch, n_ep, tr, va, lr, t, best):
-        marker = " ← BEST" if best else ""
+        marker = " <- BEST" if best else ""
         # FIX Issue 6: Show all individual loss components for debugging
         print(f"  Epoch {epoch:4d}/{n_ep}"
               f"  | Train: {tr['total_loss']:.3f} (H:{tr['heatmap_loss']:.3f} C:{tr['coord_loss']:.3f})"
@@ -671,16 +671,99 @@ class Logger:
 
 
 # =============================================================================
+# TRAINING UTILITIES
+# =============================================================================
+
+def resolve_device(device_name: str) -> torch.device:
+    """Resolve requested device name to an available torch.device."""
+    requested = (device_name or "auto").lower()
+
+    if requested == "auto":
+        return config.DEVICE
+
+    if requested == "xpu":
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            return torch.device("xpu")
+        raise RuntimeError("Requested --device xpu, but torch.xpu.is_available() is False.")
+
+    if requested == "cuda":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        raise RuntimeError("Requested --device cuda, but torch.cuda.is_available() is False.")
+
+    if requested == "cpu":
+        return torch.device("cpu")
+
+    raise ValueError(f"Unsupported device '{device_name}'.")
+
+
+def is_device_available(device: torch.device) -> bool:
+    """Checks runtime availability for a given torch.device type."""
+    if device.type == "xpu":
+        return hasattr(torch, "xpu") and torch.xpu.is_available()
+    if device.type == "cuda":
+        return torch.cuda.is_available()
+    return True
+
+
+def is_xpu_device_lost_error(exc: RuntimeError) -> bool:
+    """Detect Intel Level Zero device-lost style runtime errors."""
+    msg = str(exc)
+    patterns = [
+        "UR_RESULT_ERROR_DEVICE_LOST",
+        "UR_RESULT_ERROR_DEVICE_HUNG",
+        "level_zero backend failed",
+        "device lost",
+    ]
+    return any(p in msg for p in patterns)
+
+
+def build_dataloaders(train_ds, val_ds, batch_size: int, num_workers: int, device: torch.device):
+    """
+    Build train/val dataloaders with stable memory settings per device.
+    """
+    # Keep pin_memory for CUDA only; this is the most stable default.
+    pin_memory = (device.type == "cuda")
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=collate_scenes,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=collate_scenes,
+    )
+    return train_loader, val_loader
+
+
+# =============================================================================
 # MAIN TRAINING FUNCTION
 # =============================================================================
 
 def train(args):
     os.makedirs(config.MODEL_DIR, exist_ok=True)
-    device = config.DEVICE
+    device = resolve_device(args.device)
+    num_workers = max(0, int(args.num_workers))
+    preferred_device = device
+    preferred_num_workers = num_workers
+    fallback_active = False
+    last_restore_attempt_epoch = 0
+    restore_retry_every = max(1, int(args.accelerator_retry_every))
 
     print(f"\n{'='*65}")
     print(f"  COMPTON SOURCE LOCALISER — TRAINING")
     print(f"  Device: {device}  |  Epochs: {args.epochs}  |  Batch: {args.batch_size}")
+    print(f"  DataLoader workers: {num_workers}")
+    if preferred_device.type != "cpu":
+        print(f"  Accelerator recheck: every {restore_retry_every} epoch(s)")
     print(f"  Sources per scene: 1–{MAX_SOURCES}  |  Features: {config.N_INPUT_FEATURES}")
     print(f"{'='*65}\n")
 
@@ -703,16 +786,17 @@ def train(args):
     
     print(f"  Train: {n_train} (with augmentation) |  Val: {n_val} (no augmentation)\n")
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
-                              num_workers=4, pin_memory=(device.type=="xpu"),
-                              collate_fn=collate_scenes)
-    val_loader   = DataLoader(val_ds,   batch_size=args.batch_size, shuffle=False,
-                              num_workers=4, pin_memory=(device.type=="xpu"),
-                              collate_fn=collate_scenes)
+    train_loader, val_loader = build_dataloaders(
+        train_ds=train_ds,
+        val_ds=val_ds,
+        batch_size=args.batch_size,
+        num_workers=num_workers,
+        device=device,
+    )
 
     model = ComptonSourceLocaliser().to(device)
     
-# ← Initialized weights immediately overwritten!
+# NOTE: Initialized weights may be overwritten by loaded checkpoints.
     criterion = MultiSourceLoss(
         lambda_heatmap=config.LAMBDA_HEATMAP,
         lambda_coord=config.LAMBDA_COORD,
@@ -728,7 +812,7 @@ def train(args):
 
     print(f"  Parameters: {model.count_parameters():,}")
     print(f"  Loss weights: H={config.LAMBDA_HEATMAP:.1f} C={config.LAMBDA_COORD:.1f} Conf={config.LAMBDA_CONFIDENCE:.1f} Count={config.LAMBDA_COUNT:.1f}")
-    print(f"  {'─'*63}")
+    print(f"  {'-'*63}")
 
     best_val  = float("inf")
     no_improve = 0
@@ -740,30 +824,113 @@ def train(args):
 
     warmup_epochs = 5
 
+    def fallback_after_xpu_failure(error_obj, epoch_idx: int):
+        """Switch from XPU to a stable fallback device and rebuild loaders."""
+        nonlocal device, model, train_loader, val_loader, num_workers
+        nonlocal fallback_active, last_restore_attempt_epoch
+
+        if torch.cuda.is_available():
+            fallback_device = torch.device("cuda")
+        else:
+            fallback_device = torch.device("cpu")
+
+        print("\n  [WARN] XPU device was lost.")
+        print(f"  [WARN] Error: {error_obj}")
+        print(f"  [WARN] Falling back to {fallback_device}.")
+
+        # Reduce loader pressure for stability after fallback.
+        num_workers = min(num_workers, 2)
+
+        try:
+            if hasattr(torch, "xpu"):
+                torch.xpu.empty_cache()
+        except Exception:
+            pass
+
+        device = fallback_device
+        model = model.to(device)
+        train_loader, val_loader = build_dataloaders(
+            train_ds=train_ds,
+            val_ds=val_ds,
+            batch_size=args.batch_size,
+            num_workers=num_workers,
+            device=device,
+        )
+        fallback_active = (device.type != preferred_device.type)
+        last_restore_attempt_epoch = epoch_idx
+
     for epoch in range(1, args.epochs + 1):
+        if fallback_active and preferred_device.type != "cpu":
+            can_retry = (epoch - last_restore_attempt_epoch) >= restore_retry_every
+            if can_retry and is_device_available(preferred_device):
+                last_restore_attempt_epoch = epoch
+                try:
+                    model = model.to(preferred_device)
+                    device = preferred_device
+                    num_workers = preferred_num_workers
+                    train_loader, val_loader = build_dataloaders(
+                        train_ds=train_ds,
+                        val_ds=val_ds,
+                        batch_size=args.batch_size,
+                        num_workers=num_workers,
+                        device=device,
+                    )
+                    fallback_active = False
+                    print(f"\n  [INFO] Restored accelerator: {device}")
+                except RuntimeError as restore_exc:
+                    print(f"\n  [WARN] Accelerator restore attempt failed: {restore_exc}")
+
         if epoch <= warmup_epochs:
             warmup_lr = get_warmup_lr(epoch, warmup_epochs=warmup_epochs, base_lr=args.lr)
             for param_group in optimizer.param_groups:
                 param_group["lr"] = warmup_lr
 
         t0 = time.time()
-        tr = run_one_epoch(model, train_loader, criterion, optimizer, device, True)
-        va = run_one_epoch(model, val_loader,   criterion, None,      device, False)
+        try:
+            tr = run_one_epoch(model, train_loader, criterion, optimizer, device, True)
+            va = run_one_epoch(model, val_loader,   criterion, None,      device, False)
+        except RuntimeError as exc:
+            if device.type == "xpu" and is_xpu_device_lost_error(exc):
+                fallback_after_xpu_failure(exc, epoch)
+
+                tr = run_one_epoch(model, train_loader, criterion, optimizer, device, True)
+                va = run_one_epoch(model, val_loader,   criterion, None,      device, False)
+            else:
+                raise
         t  = time.time() - t0
         lr = optimizer.param_groups[0]["lr"]
 
-        is_best = va["total_loss"] < best_val
-        if is_best:
-            best_val   = va["total_loss"]
-            no_improve = 0
-            torch.save({
+        is_best = False
+        if va["total_loss"] < best_val:
+            checkpoint = {
                 "epoch":       epoch,
                 "model_state": model.state_dict(),
-                "val_loss":    best_val,
+                "val_loss":    va["total_loss"],
                 "val_xyz_mm":  va["err_xyz_mm"],
                 "max_sources": config.MAX_SOURCES,
                 "n_features":  config.N_INPUT_FEATURES,
-            }, best_path)
+            }
+            try:
+                torch.save(checkpoint, best_path)
+                best_val   = va["total_loss"]
+                no_improve = 0
+                is_best = True
+            except RuntimeError as exc:
+                if device.type == "xpu" and is_xpu_device_lost_error(exc):
+                    print("\n  [WARN] Checkpoint save failed due XPU device loss.")
+                    fallback_after_xpu_failure(exc, epoch)
+                    try:
+                        checkpoint["model_state"] = model.state_dict()
+                        torch.save(checkpoint, best_path)
+                        best_val   = va["total_loss"]
+                        no_improve = 0
+                        is_best = True
+                        print("  [INFO] Checkpoint saved after fallback.")
+                    except Exception as save_retry_exc:
+                        print(f"  [WARN] Could not save checkpoint after fallback: {save_retry_exc}")
+                        no_improve += 1
+                else:
+                    raise
         else:
             no_improve += 1
 
@@ -776,7 +943,7 @@ def train(args):
             print(f"\n  Early stopping at epoch {epoch} ({config.EARLY_STOP_PATIENCE} epochs without improvement).")
             break
 
-    print(f"\n  Best val loss: {best_val:.6f}  →  {best_path}\n")
+    print(f"\n  Best val loss: {best_val:.6f}  ->  {best_path}\n")
 
 
 # =============================================================================
@@ -788,6 +955,13 @@ def parse_arguments():
     p.add_argument("--epochs",         type=int,   default=config.EPOCHS)
     p.add_argument("--batch-size",     type=int,   default=config.BATCH_SIZE)
     p.add_argument("--lr",             type=float, default=config.LEARNING_RATE)
+    p.add_argument("--device",         type=str,   default="auto",
+                   choices=["auto", "xpu", "cuda", "cpu"],
+                   help="Training device. 'auto' uses config/device detection.")
+    p.add_argument("--num-workers",    type=int,   default=4,
+                   help="DataLoader worker processes.")
+    p.add_argument("--accelerator-retry-every", type=int, default=1,
+                   help="After fallback, retry preferred accelerator every N epochs.")
     return p.parse_args()
 
 

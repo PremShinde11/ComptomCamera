@@ -485,7 +485,7 @@ def evaluate(args):
     results_df.to_csv(csv_out, index=False)
     print(f"  Results saved  → {csv_out}")
 
-    plot_histograms(results_df, os.path.join(config.RESULTS_DIR, "error_histograms.png"))
+    plot_histograms(results_df, os.path.join(config.RESULTS_DIR, "error_histograms_src2.png"))
     
     # FIX: Run threshold sweep to find optimal confidence threshold
     threshold_sweep(results_df)
@@ -496,7 +496,7 @@ def evaluate(args):
 def parse_args():
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--model-path", type=str,
-                   default=os.path.join(config.MODEL_DIR, "best_modelV_g.pth"))
+                   default=os.path.join(config.MODEL_DIR, "best_model_src1-1_t1_100p_t2_0p_t3_0p_t4_0p.pth"))
     return p.parse_args()
 
 

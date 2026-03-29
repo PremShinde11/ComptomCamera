@@ -452,7 +452,7 @@ def inspect_scene(csv_path, model_path, save, out_dir):
     # Always save the figure - interactive display disabled for compatibility
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.splitext(os.path.basename(csv_path))[0]
-    out  = os.path.join(out_dir, f"inspect_{base}.png")
+    out  = os.path.join(out_dir, f"inspect__{base}.png")
     plt.savefig(out, dpi=130, bbox_inches="tight", facecolor=fig.get_facecolor())
     plt.close()
     print(f"  Figure saved -> {out}")
@@ -465,7 +465,7 @@ def inspect_scene(csv_path, model_path, save, out_dir):
 def parse_args():
     p = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--csv",        type=str, default=os.path.join(config.TEST_DIR, "SIM_events_source_0009.csv"))
-    p.add_argument("--model-path", type=str, default=os.path.join(config.MODEL_DIR, "best_model.pth"))
+    p.add_argument("--model-path", type=str, default=os.path.join(config.MODEL_DIR, "best_model_src1-1_t1_100p_t2_0p_t3_0p_t4_0p.pth"))
     p.add_argument("--save",       action="store_true", default=False)
     p.add_argument("--output-dir", type=str, default=config.RESULTS_DIR)
     return p.parse_args()

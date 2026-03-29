@@ -46,7 +46,20 @@
 #      slot, allowing the network to handle varying numbers of sources.
 #   3. Count Head: Explicitly classifies HOW MANY sources (0-5) are in the
 #      scene, used at inference to select the top valid coordinate predictions.
-#
+
+#        [ Combined Loss Function ]
+ #     ├─ Heatmap Loss    (BCE) : Compares `heatmap_pred` vs `target_heatmap` (Weight: 1.4)
+  #    ├─ Coordinate Loss (MSE) : Compares matched (X,Y,Z) vs `target_coords` (Weight: 10.0)
+   #   ├─ Confidence Loss (BCE) : Did matched slots get High Conf, and empty slots Low Conf? (Weight: 1.5)
+    #  ├─ Regularize Loss (MSE) : Pushes unmatched/empty predicted slots to origin (0,0,0) (Weight: 0.3)
+     # └─ Count Loss       (CE) : Compares `count_logits_pred` vs `count_target` (Weight: 1.5)
+      #▼
+      #   [ Optimizer (AdamW) ]
+      #│  Calculates Gradients (Backward Pass).
+      #│  Updates Network Weights to minimize the Combined Loss.
+#ref:
+#Vaswani et al. (2017). "Attention Is All You Need." (The original Transformer paper).
+#Carion et al. (2020). "End-to-End Object Detection with Transformers" (DETR). This paper is the exact inspiration for the "Hungarian Matching" and "Coordinate + Count Head" architecture used in this code.
 # DFG Compton Camera Project — University of Siegen
 # =============================================================================
 
@@ -88,7 +101,7 @@ class EventEncoder(nn.Module):
         ----------
         n_input_features : int   — raw features per event (8 in our case)
         d_model          : int   — Transformer embedding dimension
-        dropout          : float — dropout rate
+        dropout          : float — dropout rate for regularisation      
         """
         super().__init__()
 
@@ -169,7 +182,7 @@ class ComptonTransformerEncoder(nn.Module):
         """
         super().__init__()
 
-        # Build one Transformer encoder layer
+        # Build one Transformer encoder layer because PyTorch's nn.TransformerEncoder stacks identical layers.
         single_encoder_layer = nn.TransformerEncoderLayer(
             d_model         = d_model,
             nhead           = n_heads,
@@ -179,7 +192,7 @@ class ComptonTransformerEncoder(nn.Module):
             norm_first      = True,   # pre-LN is more stable than post-LN
         )
 
-        # Stack N_ENCODER_LAYERS of the above
+        # Stack N_ENCODER_LAYERS of the above to create the full Transformer encoder
         self.transformer_encoder = nn.TransformerEncoder(
             encoder_layer = single_encoder_layer,
             num_layers    = n_encoder_layers,
@@ -524,9 +537,9 @@ class ComptonSourceLocaliser(nn.Module):
     Full end-to-end model for Compton camera source localisation.
 
     Combines all five components into one forward pass:
-        1. EventEncoder          — per-event feature projection
-        2. TransformerEncoder    — cross-event self-attention
-        3. MaskedGlobalAvgPool  — aggregate N events → 1 latent vector
+        1. EventEncoder          — per-event feature projection 
+        2. TransformerEncoder    — cross-event self-attention to isolate signal
+        3. MaskedGlobalAvgPool  — aggregate N events → 1 latent vector 
         4. SpatialHeatmapDecoder — latent → 2D XY image (for visualisation)
         5. CoordinateMlpHead    — latent → (x, y, z) coordinates (for metrics)
 
@@ -707,6 +720,7 @@ class ComptonLocalisationLoss(nn.Module):
 
     The losses are added with configurable weights (lambda_*) so you
     can easily tune the trade-off.
+    
     """
 
     def __init__(
@@ -770,6 +784,8 @@ class ComptonLocalisationLoss(nn.Module):
         loss_coord        : scalar tensor — coordinate component (for logging)
         loss_confidence   : scalar tensor — confidence component (for logging)
         loss_count        : scalar tensor — count component (for logging)
+
+
         """
         # Heatmap loss: BCE between predicted map and Gaussian target
         loss_heatmap = self.bce_loss(pred_heatmap, target_heatmap)
@@ -794,7 +810,7 @@ class ComptonLocalisationLoss(nn.Module):
 
         # Confidence loss: BCE between predicted confidence and matching labels
         # pred_coords_and_conf[:, :, 3] contains raw confidence logits
-        pred_conf_logits = pred_coords_and_conf[:, :, 3]  # (batch, MAX_SOURCES)
+        pred_conf_logits = pred_coords_and_conf[:, :, 3]  # (batch, MAX_SOURCES), 3rd index is confidence logit
         loss_confidence = self.bce_logits_loss(pred_conf_logits, confidence_labels)
 
         # Count loss: cross-entropy between predicted logits and true counts
