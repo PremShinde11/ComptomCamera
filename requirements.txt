@@ -1,0 +1,10 @@
+# Core ML / scientific stack
+torch>=2.0
+numpy
+pandas
+scipy
+matplotlib
+
+# Optional Intel acceleration for XPU/IPEX setups.
+# Uncomment if you are using the Intel PyTorch extension.
+# intel-extension-for-pytorch
